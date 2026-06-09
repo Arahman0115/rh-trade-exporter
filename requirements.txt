@@ -6,3 +6,6 @@ openpyxl
 requests
 yfinance
 uvicorn[standard]
+snaptrade-python-sdk
+python-dotenv
+firebase-admin

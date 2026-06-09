@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Trade Dashboard — Sign In</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  body { display: flex; align-items: center; justify-content: center; min-height: 100vh; background: #0f1117; }
+  .login-card {
+    background: #1a1d27; border: 1px solid #2a2d3a; border-radius: 12px;
+    padding: 48px 40px; width: 100%; max-width: 400px; text-align: center;
+  }
+  .login-card h1 { font-size: 1.5rem; color: #f1f5f9; margin: 0 0 8px; }
+  .login-card p { color: #64748b; font-size: 0.9rem; margin: 0 0 32px; }
+  .btn-google {
+    display: flex; align-items: center; justify-content: center; gap: 12px;
+    width: 100%; padding: 12px 20px; background: #fff; color: #1e293b;
+    border: none; border-radius: 8px; font-size: 0.95rem; font-weight: 500;
+    cursor: pointer; transition: background 0.15s;
+  }
+  .btn-google:hover { background: #f1f5f9; }
+  .btn-google svg { width: 20px; height: 20px; }
+  .error-msg { color: #f87171; font-size: 0.85rem; margin-top: 16px; min-height: 20px; }
+  .logo { font-size: 2rem; margin-bottom: 16px; }
+</style>
+</head>
+<body>
+<div class="login-card">
+  <div class="logo">📈</div>
+  <h1>Trade Dashboard</h1>
+  <p>Sign in to view your Robinhood options history</p>
+
+  <button class="btn-google" id="btn-google">
+    <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+      <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
+      <path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/>
+      <path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l3.66-2.84z" fill="#FBBC05"/>
+      <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/>
+    </svg>
+    Continue with Google
+  </button>
+
+  <div class="error-msg" id="error-msg"></div>
+</div>
+
+<!-- Firebase SDK -->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyDQ-I5TUeIkrn1SpCI2cTamgRnjR4qHp_c",
+    authDomain: "intervi-2ee7a.firebaseapp.com",
+    projectId: "intervi-2ee7a",
+    storageBucket: "intervi-2ee7a.firebasestorage.app",
+    messagingSenderId: "455347633345",
+    appId: "1:455347633345:web:7dc3b1918dd6a8b6656840",
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const auth = getAuth(app);
+  const provider = new GoogleAuthProvider();
+
+  // If already signed in, go straight to dashboard
+  onAuthStateChanged(auth, user => {
+    if (user) window.location.href = "/dashboard";
+  });
+
+  document.getElementById("btn-google").addEventListener("click", async () => {
+    const errEl = document.getElementById("error-msg");
+    errEl.textContent = "";
+    try {
+      const result = await signInWithPopup(auth, provider);
+      const idToken = await result.user.getIdToken();
+
+      // Register user on backend (idempotent)
+      const resp = await fetch("/api/auth/register", {
+        method: "POST",
+        headers: { "Authorization": "Bearer " + idToken },
+      });
+      const data = await resp.json();
+
+      if (data.broker_connected) {
+        window.location.href = "/dashboard";
+      } else {
+        // New user — need to connect broker
+        window.location.href = "/connect?token=" + encodeURIComponent(idToken);
+      }
+    } catch (e) {
+      errEl.textContent = e.message || "Sign-in failed. Please try again.";
+    }
+  });
+</script>
+</body>
+</html>

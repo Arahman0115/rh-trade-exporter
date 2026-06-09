@@ -294,7 +294,7 @@
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(TOKEN ? { 'Authorization': 'Bearer ' + TOKEN } : {}),
+          ...(window.__fbToken ? { 'Authorization': 'Bearer ' + window.__fbToken } : {}),
         },
         body: JSON.stringify({ token: blob }),
       });
@@ -453,7 +453,7 @@
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(TOKEN ? { 'Authorization': 'Bearer ' + TOKEN } : {}),
+          ...(window.__fbToken ? { 'Authorization': 'Bearer ' + window.__fbToken } : {}),
         },
         body: JSON.stringify({ script }),
       });

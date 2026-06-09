@@ -71,6 +71,8 @@ def validate_token(raw: str) -> str:
     if not token:
         print("\n❌ Token is empty.")
         sys.exit(1)
+    # Strip any non-ASCII characters (e.g. unicode ellipsis RH sometimes embeds in tokens)
+    token = token.encode("ascii", errors="ignore").decode("ascii")
     return f"Bearer {token}"
 
 

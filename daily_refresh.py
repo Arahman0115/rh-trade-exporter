@@ -26,7 +26,7 @@ BASE = Path(__file__).resolve().parent
 PY = sys.executable
 
 STEPS = [
-    ("hood",         [PY, "-u", str(BASE / "hood.py")]),
+    ("hood",         [PY, "-u", str(BASE / "snaptrade_hood.py")]),
     ("cash_flow",    [PY, "-u", str(BASE / "cash_flow.py")]),
     ("spy_intraday", [PY, "-u", str(BASE / "spy_intraday.py")]),
     ("spy_daily",    [PY, "-u", str(BASE / "spy_daily.py")]),

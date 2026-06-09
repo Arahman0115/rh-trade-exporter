@@ -6,6 +6,7 @@ body{font-family:'Inter',-apple-system,BlinkMacSystemFont,sans-serif;background:
 .top-nav{display:flex;align-items:center;justify-content:space-between;background:#14161e;border-bottom:1px solid #2a2d3a;padding:0 24px;height:52px;position:sticky;top:0;z-index:100}
 .nav-brand{font-size:15px;font-weight:700;color:#fff;letter-spacing:-.3px}
 .nav-tabs{display:flex;gap:4px}
+.nav-user{display:flex;align-items:center;gap:8px;flex-shrink:0}
 .nav-tab{padding:8px 16px;font-size:13px;color:#888;cursor:pointer;border-radius:8px;text-decoration:none;transition:all .15s;user-select:none}
 .nav-tab:hover{color:#ccc;background:#1a1d27}
 .nav-tab.active{color:#fff;background:#262938}

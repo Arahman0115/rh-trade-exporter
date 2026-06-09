@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Connect Robinhood — Trade Dashboard</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  body { display: flex; align-items: center; justify-content: center; min-height: 100vh; background: #0f1117; }
+  .card {
+    background: #1a1d27; border: 1px solid #2a2d3a; border-radius: 12px;
+    padding: 48px 40px; width: 100%; max-width: 460px; text-align: center;
+  }
+  .card h1 { font-size: 1.4rem; color: #f1f5f9; margin: 0 0 10px; }
+  .card p { color: #64748b; font-size: 0.9rem; margin: 0 0 8px; line-height: 1.6; }
+  .steps { text-align: left; background: #0f1117; border-radius: 8px; padding: 16px 20px; margin: 24px 0; }
+  .step { display: flex; gap: 12px; align-items: flex-start; margin-bottom: 12px; color: #94a3b8; font-size: 0.875rem; }
+  .step:last-child { margin-bottom: 0; }
+  .step-num { background: #334155; color: #f1f5f9; border-radius: 50%; width: 22px; height: 22px;
+    display: flex; align-items: center; justify-content: center; font-size: 0.75rem; flex-shrink: 0; margin-top: 1px; }
+  .btn-primary {
+    width: 100%; padding: 12px 20px; background: #3b82f6; color: #fff;
+    border: none; border-radius: 8px; font-size: 0.95rem; font-weight: 500;
+    cursor: pointer; transition: background 0.15s;
+  }
+  .btn-primary:hover { background: #2563eb; }
+  .btn-primary:disabled { background: #1e3a5f; color: #64748b; cursor: not-allowed; }
+  .status { margin-top: 20px; font-size: 0.875rem; color: #64748b; min-height: 24px; }
+  .status.success { color: #34d399; }
+  .status.error { color: #f87171; }
+  .spinner { display: inline-block; width: 16px; height: 16px; border: 2px solid #334155;
+    border-top-color: #3b82f6; border-radius: 50%; animation: spin 0.7s linear infinite; vertical-align: middle; margin-right: 6px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .logo { font-size: 2rem; margin-bottom: 16px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="logo">🔗</div>
+  <h1>Connect Robinhood</h1>
+  <p>Link your Robinhood account so we can securely pull your options trade history.</p>
+
+  <div class="steps">
+    <div class="step"><div class="step-num">1</div><span>Click the button below — you'll be taken to SnapTrade's secure connection portal</span></div>
+    <div class="step"><div class="step-num">2</div><span>Log in to Robinhood on SnapTrade's portal</span></div>
+    <div class="step"><div class="step-num">3</div><span>You'll be redirected back here automatically</span></div>
+  </div>
+
+  <button class="btn-primary" id="btn-connect">Connect Robinhood via SnapTrade</button>
+  <div class="status" id="status"></div>
+</div>
+
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import { getAuth, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyDQ-I5TUeIkrn1SpCI2cTamgRnjR4qHp_c",
+    authDomain: "intervi-2ee7a.firebaseapp.com",
+    projectId: "intervi-2ee7a",
+    storageBucket: "intervi-2ee7a.firebasestorage.app",
+    messagingSenderId: "455347633345",
+    appId: "1:455347633345:web:7dc3b1918dd6a8b6656840",
+  };
+
+  const fbApp = initializeApp(firebaseConfig);
+  const auth = getAuth(fbApp);
+
+  const btn = document.getElementById("btn-connect");
+  const statusEl = document.getElementById("status");
+
+  // Token may be passed in query param (from login redirect) or from Firebase session
+  const params = new URLSearchParams(window.location.search);
+  let idToken = params.get("token") || "";
+
+  // Check if coming back from SnapTrade portal
+  if (params.get("connected") === "1") {
+    statusEl.className = "status";
+    statusEl.innerHTML = '<span class="spinner"></span>Finalising connection…';
+    btn.disabled = true;
+
+    onAuthStateChanged(auth, async user => {
+      if (!user) { window.location.href = "/static/login.html"; return; }
+      idToken = await user.getIdToken();
+      try {
+        await fetch("/api/auth/broker-connected", {
+          method: "POST",
+          headers: { "Authorization": "Bearer " + idToken },
+        });
+        statusEl.className = "status success";
+        statusEl.textContent = "✓ Robinhood connected! Redirecting to your dashboard…";
+        setTimeout(() => { window.location.href = "/dashboard"; }, 1500);
+      } catch (e) {
+        statusEl.className = "status error";
+        statusEl.textContent = "Something went wrong. Please try again.";
+        btn.disabled = false;
+      }
+    });
+
+  } else {
+    // Normal page load — ensure user is authed
+    onAuthStateChanged(auth, async user => {
+      if (!user) { window.location.href = "/static/login.html"; return; }
+      idToken = await user.getIdToken();
+    });
+
+    btn.addEventListener("click", async () => {
+      if (!idToken) { statusEl.className = "status error"; statusEl.textContent = "Not signed in."; return; }
+      btn.disabled = true;
+      statusEl.className = "status";
+      statusEl.innerHTML = '<span class="spinner"></span>Generating connection link…';
+
+      try {
+        const redirectBack = window.location.origin + "/connect?connected=1";
+        const resp = await fetch(`/api/auth/connect-broker?redirect_uri=${encodeURIComponent(redirectBack)}`, {
+          headers: { "Authorization": "Bearer " + idToken },
+        });
+        if (!resp.ok) throw new Error(await resp.text());
+        const data = await resp.json();
+        if (!data.portal_url) throw new Error("No portal URL returned");
+        statusEl.textContent = "Redirecting to SnapTrade…";
+        window.location.href = data.portal_url;
+      } catch (e) {
+        statusEl.className = "status error";
+        statusEl.textContent = "Failed: " + (e.message || "unknown error");
+        btn.disabled = false;
+      }
+    });
+  }
+</script>
+</body>
+</html>

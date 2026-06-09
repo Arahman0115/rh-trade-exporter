@@ -1,7 +1,6 @@
-"""FastAPI dashboard server for rh-trade-exporter."""
+"""FastAPI dashboard server — multi-user, Firebase Auth + SnapTrade."""
 
 import base64
-import csv
 import json
 import os
 import re
@@ -16,96 +15,248 @@ from pathlib import Path
 from typing import Optional
 
 import requests
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request, Depends, Query
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+
+load_dotenv()
 
 app = FastAPI(title="RH Trade Dashboard")
 
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUTS_DIR = BASE_DIR / "outputs"
 STATIC_DIR = BASE_DIR / "static"
-TOKEN_FILE = BASE_DIR / ".server_token"
-RH_TOKEN_FILE = BASE_DIR / ".rh_token"
 JOBS_DIR = OUTPUTS_DIR / ".admin_jobs"
-NOTES_FILE = OUTPUTS_DIR / "journal_notes.json"
 
-# Admin job whitelist — never accept arbitrary commands.
-ADMIN_SCRIPTS = {
-    "hood":              [sys.executable, str(BASE_DIR / "hood.py")],
-    "cash_flow":         [sys.executable, str(BASE_DIR / "cash_flow.py")],
-    "backfill":          [sys.executable, str(BASE_DIR / "cash_flow.py"), "--backfill"],
-    "spy_daily":         [sys.executable, str(BASE_DIR / "spy_daily.py")],
-    "spy_intraday":      [sys.executable, str(BASE_DIR / "spy_intraday.py")],
-    "spy_intraday_back": [sys.executable, str(BASE_DIR / "spy_intraday.py"), "--backfill"],
-    # Combined: runs hood → cash_flow → spy_intraday → spy_daily, abort-on-fail.
-    # Emits [STEP] markers so the UI can mirror per-step status to child rows.
-    "daily_refresh":     [sys.executable, "-u", str(BASE_DIR / "daily_refresh.py")],
-}
+# ── Firebase ──────────────────────────────────────────────────────────────────
 
-# In-memory job table. Single-worker uvicorn assumed.
-_jobs_lock = threading.Lock()
-_jobs: dict = {}  # job_id -> {state, script, started_at, ended_at, exit_code, log_path, proc}
+_firebase_ready = False
 
-# --- Auth ---
-
-def _load_token() -> str:
+def _init_firebase():
+    global _firebase_ready
+    if _firebase_ready:
+        return
     try:
-        return TOKEN_FILE.read_text().strip()
-    except FileNotFoundError:
-        return ""
+        from firebase_setup import init_firebase
+        init_firebase()
+        _firebase_ready = True
+    except Exception as e:
+        print(f"⚠ Firebase init failed: {e}. Auth will be disabled.")
 
-def verify_token(request: Request, token: Optional[str] = Query(None)):
-    expected = _load_token()
-    if not expected:
-        return  # no token file = auth disabled (local dev)
-    # Check query param first, then Authorization header
-    if token and token == expected:
-        return
-    auth = request.headers.get("authorization", "")
-    if auth.startswith("Bearer ") and auth[7:].strip() == expected:
-        return
-    raise HTTPException(status_code=401, detail="Unauthorized")
+_init_firebase()
 
-# --- CSV helpers ---
+# ── Auth ──────────────────────────────────────────────────────────────────────
 
-# Map CSV column names to clean JSON keys
+async def verify_firebase_token(request: Request, token: Optional[str] = Query(None)) -> dict:
+    """Verify Firebase ID token from Authorization header or ?token= param.
+    Returns decoded token claims. Raises 401 on failure.
+    If Firebase isn't configured, returns a dev-mode stub so the server still works locally.
+    """
+    if not _firebase_ready:
+        # Dev mode — no auth
+        return {"uid": "dev-user", "email": "dev@local"}
+
+    raw = token
+    if not raw:
+        auth_header = request.headers.get("authorization", "")
+        if auth_header.startswith("Bearer "):
+            raw = auth_header[7:].strip()
+    if not raw:
+        raise HTTPException(status_code=401, detail="Missing auth token")
+    try:
+        from firebase_admin import auth as fb_auth
+        decoded = fb_auth.verify_id_token(raw)
+        return decoded
+    except Exception as e:
+        raise HTTPException(status_code=401, detail=f"Invalid token: {e}")
+
+
+# ── SnapTrade client ───────────────────────────────────────────────────────────
+
+def _snaptrade_client():
+    from snaptrade_client import SnapTrade
+    return SnapTrade(
+        client_id=os.environ["SNAPTRADE_CLIENT_ID"],
+        consumer_key=os.environ["SNAPTRADE_CONSUMER_KEY"],
+    )
+
+# ── Onboarding endpoints ───────────────────────────────────────────────────────
+
+@app.post("/api/auth/register")
+async def register_user(request: Request, claims: dict = Depends(verify_firebase_token)):
+    """
+    Called after Firebase sign-in on first visit.
+    1. Checks if user already exists in Firestore.
+    2. If new: registers them with SnapTrade, stores userId+secret in Firestore.
+    Returns user profile + whether broker is connected.
+    """
+    import db
+    uid = claims["uid"]
+    user = db.get_user(uid)
+    if user:
+        return {"uid": uid, "new": False, "broker_connected": user.get("broker_connected", False)}
+
+    # New user — register with SnapTrade
+    st = _snaptrade_client()
+    try:
+        resp = st.authentication.register_snap_trade_user(body={"userId": uid})
+        st_secret = resp.body.get("userSecret") or resp.body.get("user_secret", "")
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"SnapTrade registration failed: {e}")
+
+    user = db.create_user(
+        uid=uid,
+        email=claims.get("email", ""),
+        display_name=claims.get("name", ""),
+        snaptrade_user_id=uid,
+        snaptrade_user_secret=st_secret,
+    )
+    return {"uid": uid, "new": True, "broker_connected": False}
+
+
+@app.get("/api/auth/connect-broker")
+async def connect_broker(
+    redirect_uri: str = Query(..., description="Where to send the user after connecting"),
+    claims: dict = Depends(verify_firebase_token),
+):
+    """
+    Generates a SnapTrade brokerage connection portal URL for the user.
+    Frontend redirects the user to the returned URL.
+    After connecting, SnapTrade redirects back to redirect_uri.
+    """
+    import db
+    uid = claims["uid"]
+    user = db.get_user(uid)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not registered. Call /api/auth/register first.")
+
+    st = _snaptrade_client()
+    try:
+        resp = st.authentication.login_snap_trade_user(
+            user_id=user["snaptrade_user_id"],
+            user_secret=user["snaptrade_user_secret"],
+            body={
+                "broker": "ROBINHOOD",
+                "immediateRedirect": True,
+                "customRedirect": redirect_uri,
+            },
+        )
+        portal_url = resp.body.get("redirectURI") or resp.body.get("redirect_uri", "")
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"SnapTrade portal error: {e}")
+
+    return {"portal_url": portal_url}
+
+
+@app.post("/api/auth/broker-connected")
+async def broker_connected_callback(claims: dict = Depends(verify_firebase_token)):
+    """
+    Called by frontend after user returns from SnapTrade portal.
+    Marks broker as connected and kicks off the initial trade fetch.
+    """
+    import db
+    uid = claims["uid"]
+    db.mark_broker_connected(uid)
+
+    # Kick off initial data fetch in background
+    threading.Thread(target=_fetch_user_trades, args=(uid,), daemon=True).start()
+    return {"ok": True, "message": "Broker connected. Fetching your trades in the background."}
+
+
+@app.get("/api/auth/me")
+async def get_me(claims: dict = Depends(verify_firebase_token)):
+    """Returns the current user's profile."""
+    import db
+    uid = claims["uid"]
+    user = db.get_user(uid)
+    if not user:
+        return {"uid": uid, "registered": False}
+    return {
+        "uid": uid,
+        "registered": True,
+        "email": user.get("email"),
+        "display_name": user.get("display_name"),
+        "broker_connected": user.get("broker_connected", False),
+        "broker_connected_at": str(user.get("broker_connected_at") or ""),
+    }
+
+
+# ── Background trade fetch ─────────────────────────────────────────────────────
+
+def _fetch_user_trades(uid: str):
+    """Run snaptrade_hood logic for a specific user, write results to Firestore."""
+    try:
+        import db
+        user = db.get_user(uid)
+        if not user:
+            return
+
+        # Import the core functions from snaptrade_hood
+        sys.path.insert(0, str(BASE_DIR))
+        import snaptrade_hood as sh
+        from snaptrade_client import SnapTrade
+
+        st = SnapTrade(
+            client_id=os.environ["SNAPTRADE_CLIENT_ID"],
+            consumer_key=os.environ["SNAPTRADE_CONSUMER_KEY"],
+        )
+
+        # Patch credentials for this user
+        sh.USER_ID = user["snaptrade_user_id"]
+        sh.USER_SECRET = user["snaptrade_user_secret"]
+
+        accounts = sh.fetch_accounts(st)
+        if not accounts:
+            print(f"[fetch_user_trades] No accounts for {uid}")
+            return
+
+        all_orders = sh.fetch_all_orders(st, accounts)
+        buckets = sh.classify_orders(all_orders)
+        executions = sh.parse_executions(buckets["filled"])
+        trade_rows, unmatched = sh.pair_into_trade_rows(executions)
+
+        if trade_rows:
+            market = sh.fetch_market_data(trade_rows)
+            trade_dates = [r["entry_time"].strftime("%Y-%m-%d") for r in trade_rows if r["entry_time"]]
+            vix = sh.fetch_vix(list(set(trade_dates)))
+            sh.enrich_intraday(trade_rows)
+
+            spy_rows   = [r for r in trade_rows if r["symbol"].upper() == "SPY"]
+            other_rows = [r for r in trade_rows if r["symbol"].upper() != "SPY"]
+
+            import pandas as pd
+            spy_df   = sh.build_trade_df(spy_rows, market, vix)
+            other_df = sh.build_trade_df(other_rows, market, vix)
+
+            all_df = pd.concat([spy_df, other_df], ignore_index=True) if not spy_df.empty or not other_df.empty else pd.DataFrame()
+            if not all_df.empty:
+                db.upsert_trades(uid, all_df.to_dict("records"))
+
+        if unmatched:
+            db.upsert_unmatched(uid, sh.build_unmatched_df(unmatched).to_dict("records"))
+
+        print(f"[fetch_user_trades] Done for {uid}: {len(trade_rows)} trades")
+
+    except Exception as e:
+        print(f"[fetch_user_trades] Error for {uid}: {e}")
+
+
+# ── CSV helpers (kept for admin/single-user fallback) ─────────────────────────
+
+import csv
+
 COLUMN_MAP = {
-    "Trade #": "trade_num",
-    "Date": "date",
-    "Day": "day",
-    "Account": "account",
-    "Symbol": "symbol",
-    "Expiry Date": "expiry_date",
-    "Type": "type",
-    "Strike": "strike",
-    "Qty": "qty",
-    "Asset Open": "open",
-    "Asset High": "high",
-    "Asset Low": "low",
-    "Asset Close": "close",
-    "VWAP": "vwap",
-    "8 EMA": "ema8",
-    "Entry Time": "entry_time",
-    "Exit Time": "exit_time",
-    "Hold Time (min)": "hold_time_min",
-    "Entry Hour": "entry_hour",
-    "Entry Cost": "entry_cost",
-    "Risk ($)": "risk",
-    "Exit Credit": "exit_credit",
-    "P/L ($)": "pl",
-    "Cumulative P/L ($)": "cumulative_pl",
-    "P/L (%)": "pl_pct",
-    "Win/Loss": "wl",
-    "Is Win": "is_win",
-    "VIX": "vix",
-    "Delta": "delta",
-    "Group ID": "group_id",
-    "DTE": "dte",
-    # unmatched_opens.csv-only columns
-    "Expiry": "expiry",
-    "Side": "side",
-    "Unmatched Qty": "unmatched_qty",
+    "Trade #": "trade_num", "Date": "date", "Day": "day", "Account": "account",
+    "Symbol": "symbol", "Expiry Date": "expiry_date", "Type": "type", "Strike": "strike",
+    "Qty": "qty", "Asset Open": "open", "Asset High": "high", "Asset Low": "low",
+    "Asset Close": "close", "VWAP": "vwap", "8 EMA": "ema8", "Entry Time": "entry_time",
+    "Exit Time": "exit_time", "Hold Time (min)": "hold_time_min", "Entry Hour": "entry_hour",
+    "Entry Cost": "entry_cost", "Risk ($)": "risk", "Exit Credit": "exit_credit",
+    "P/L ($)": "pl", "Cumulative P/L ($)": "cumulative_pl", "P/L (%)": "pl_pct",
+    "Win/Loss": "wl", "Is Win": "is_win", "VIX": "vix", "Delta": "delta",
+    "Group ID": "group_id", "DTE": "dte",
+    "Expiry": "expiry", "Side": "side", "Unmatched Qty": "unmatched_qty",
     "Entry Price/Share": "entry_price_share",
 }
 
@@ -113,12 +264,10 @@ INT_FIELDS = {"trade_num", "qty", "entry_hour", "is_win", "dte", "unmatched_qty"
 FLOAT_FIELDS = {
     "strike", "open", "high", "low", "close", "vwap", "ema8",
     "hold_time_min", "entry_cost", "risk", "exit_credit",
-    "pl", "cumulative_pl", "pl_pct", "vix", "delta",
-    "entry_price_share",
+    "pl", "cumulative_pl", "pl_pct", "vix", "delta", "entry_price_share",
 }
 
 def _normalize_date(d: str) -> str:
-    """Convert M/D/YYYY to YYYY-MM-DD."""
     if not d or "-" in d:
         return d
     try:
@@ -131,58 +280,24 @@ def _convert(key: str, val: str):
     if val == "":
         return None
     if key in INT_FIELDS:
-        try:
-            return int(float(val))
-        except ValueError:
-            return val
+        try: return int(float(val))
+        except ValueError: return val
     if key in FLOAT_FIELDS:
-        try:
-            return round(float(val), 2)
-        except ValueError:
-            return val
+        try: return round(float(val), 2)
+        except ValueError: return val
     return val
 
-def _compute_exit_date(entry_date: Optional[str], entry_time: Optional[str], hold_min) -> Optional[str]:
-    """Derive YYYY-MM-DD exit date from entry datetime + hold (in wall-clock minutes).
-
-    For 0DTE same-day trades, returns the entry date. For 1DTE+ trades held overnight,
-    returns the actual close date. Used for close-date P/L attribution (Option II accounting).
-    """
+def _compute_exit_date(entry_date, entry_time, hold_min):
     if not entry_date or not entry_time or hold_min is None:
         return entry_date
     try:
-        # entry_time may be HH:MM:SS or HH:MM
         t = str(entry_time)
         if t.count(":") == 1:
             t += ":00"
         entry_dt = datetime.fromisoformat(f"{entry_date}T{t}")
-        exit_dt = entry_dt + timedelta(minutes=float(hold_min))
-        return exit_dt.date().isoformat()
+        return (entry_dt + timedelta(minutes=float(hold_min))).date().isoformat()
     except Exception:
         return entry_date
-
-def _read_csv(filename: str) -> list[dict]:
-    path = OUTPUTS_DIR / filename
-    if not path.exists():
-        return []
-    with open(path, newline="") as f:
-        reader = csv.DictReader(f)
-        rows = []
-        for row in reader:
-            out = {}
-            for csv_col, val in row.items():
-                key = COLUMN_MAP.get(csv_col, csv_col)
-                out[key] = _convert(key, val)
-            # Normalize dates
-            if "date" in out:
-                out["date"] = _normalize_date(out["date"])
-            if "expiry_date" in out:
-                out["expiry_date"] = _normalize_date(out["expiry_date"])
-            # Derive exit_date for close-date attribution (Option II)
-            if "date" in out and "entry_time" in out and "hold_time_min" in out:
-                out["exit_date"] = _compute_exit_date(out.get("date"), out.get("entry_time"), out.get("hold_time_min"))
-            rows.append(out)
-        return rows
 
 def _read_jsonl(filename: str) -> list[dict]:
     path = OUTPUTS_DIR / filename
@@ -196,50 +311,56 @@ def _read_jsonl(filename: str) -> list[dict]:
                 items.append(json.loads(line))
     return items
 
-def _read_notes() -> dict:
-    if not NOTES_FILE.exists():
-        return {}
-    return json.loads(NOTES_FILE.read_text())
+# ── Trade data endpoints (per-user via Firestore) ─────────────────────────────
 
-def _write_notes(notes: dict):
-    NOTES_FILE.parent.mkdir(parents=True, exist_ok=True)
-    NOTES_FILE.write_text(json.dumps(notes, indent=2))
+def _firestore_trades_to_api(rows: list[dict]) -> list[dict]:
+    """Normalise Firestore trade docs to the same shape the old CSV endpoints returned."""
+    import math
+    out = []
+    for row in rows:
+        r = {}
+        for csv_col, api_key in COLUMN_MAP.items():
+            val = row.get(csv_col) if row.get(csv_col) is not None else row.get(api_key)
+            # Convert NaN floats to None (not JSON serializable)
+            if isinstance(val, float) and math.isnan(val):
+                val = None
+            if val is not None:
+                r[api_key] = val
+        # Normalise dates
+        if "date" in r:
+            r["date"] = _normalize_date(str(r["date"]))
+        if "expiry_date" in r:
+            r["expiry_date"] = _normalize_date(str(r["expiry_date"]))
+        if "date" in r and "entry_time" in r and "hold_time_min" in r:
+            r["exit_date"] = _compute_exit_date(r.get("date"), r.get("entry_time"), r.get("hold_time_min"))
+        out.append(r)
+    return out
 
-# --- API endpoints ---
 
 @app.get("/api/trades")
-def get_trades(symbol: Optional[str] = None, _=Depends(verify_token)):
-    spy = _read_csv("spy_trades.csv")
-    other = _read_csv("other_trades.csv")
-    all_trades = spy + other
-    if symbol:
-        sym = symbol.upper()
-        all_trades = [t for t in all_trades if (t.get("symbol") or "").upper() == sym]
-    return all_trades
+async def get_trades(symbol: Optional[str] = None, claims: dict = Depends(verify_firebase_token)):
+    import db
+    rows = db.get_trades(claims["uid"], symbol)
+    return _firestore_trades_to_api(rows)
+
 
 @app.get("/api/trades/daily")
-def get_daily(_=Depends(verify_token)):
-    """Daily aggregates bucketed by EXIT date (close-date attribution).
-
-    For 0DTE this is identical to entry-date bucketing (same date). For 1DTE+ trades
-    held overnight, P/L is attributed to the day the position was closed — which matches
-    when the loss/gain is actually realized.
-    """
-    trades = _read_csv("spy_trades.csv")
+async def get_daily(claims: dict = Depends(verify_firebase_token)):
+    import db
+    trades = _firestore_trades_to_api(db.get_trades(claims["uid"], symbol="SPY"))
     daily: dict[str, dict] = {}
     for t in trades:
-        d = t.get("exit_date") or t["date"]
+        d = t.get("exit_date") or t.get("date", "")
+        if not d:
+            continue
         if d not in daily:
             daily[d] = {"date": d, "pl": 0, "num_trades": 0, "wins": 0, "cumulative_pl": 0, "vix": t.get("vix")}
-        daily[d]["pl"] += t["pl"] or 0
+        daily[d]["pl"] += t.get("pl") or 0
         daily[d]["num_trades"] += 1
         if t.get("is_win") == 1:
             daily[d]["wins"] += 1
-        # Track latest VIX for the day (last-seen wins; trades closed later in the day take precedence)
         if t.get("vix") is not None:
             daily[d]["vix"] = t["vix"]
-    # Recompute cumulative in date order — the CSV's cumulative_pl column was computed
-    # under entry-date assumption and would be wrong here.
     sorted_days = sorted(daily.values(), key=lambda x: x["date"])
     cum = 0
     for day in sorted_days:
@@ -247,19 +368,18 @@ def get_daily(_=Depends(verify_token)):
         day["cumulative_pl"] = round(cum, 2)
     return sorted_days
 
+
 @app.get("/api/trades/open")
-def get_open(_=Depends(verify_token)):
-    return _read_csv("unmatched_opens.csv")
+async def get_open(claims: dict = Depends(verify_firebase_token)):
+    import db
+    return db.get_unmatched(claims["uid"])
+
 
 @app.get("/api/positions")
-def get_positions(_=Depends(verify_token)):
-    """Currently-open positions from unmatched_opens.csv with derived days-held + DTE remaining.
-
-    Mark prices and unrealized P/L are not yet included — those require resolving each
-    contract to an instrument URL and hitting RH /marketdata/options/, which is a follow-up.
-    """
+async def get_positions(claims: dict = Depends(verify_firebase_token)):
+    import db
     today = datetime.now().date()
-    rows = _read_csv("unmatched_opens.csv")
+    rows = db.get_unmatched(claims["uid"])
     positions = []
     for r in rows:
         entry_date = _normalize_date(r.get("date") or "")
@@ -271,43 +391,67 @@ def get_positions(_=Depends(verify_token)):
             ed, xp = None, None
         days_held = (today - ed).days if ed else None
         dte_remaining = (xp - today).days if xp else None
+        s = r.get("strike")
         positions.append({
-            "date": entry_date,
-            "account": r.get("account"),
-            "symbol": r.get("symbol"),
-            "type": r.get("type"),
-            "strike": r.get("strike"),
-            "expiry": expiry,
-            "side": r.get("side"),
-            "qty": r.get("unmatched_qty"),
-            "entry_price": r.get("entry_price_share"),
-            "entry_time": r.get("entry_time"),
-            "group_id": r.get("group_id"),
-            "days_held": days_held,
-            "dte_remaining": dte_remaining,
+            "date": entry_date, "account": r.get("account"), "symbol": r.get("symbol"),
+            "type": r.get("type"), "strike": s, "expiry": expiry,
+            "side": r.get("side"), "qty": r.get("unmatched_qty"),
+            "entry_price": r.get("entry_price_share"), "entry_time": r.get("entry_time"),
+            "group_id": r.get("group_id"), "days_held": days_held, "dte_remaining": dte_remaining,
             "expired": dte_remaining is not None and dte_remaining < 0,
-            # Stable key for cross-view linking from the calendar modal.
-            # Format strike with `:g` so 510.0 → "510" — matches how JS template literals
-            # render the same numeric value, keeping the keys identical on both sides.
-            "contract_key": (lambda s: f"{r.get('symbol','')}-"
-                                       f"{(format(s, 'g') if isinstance(s, (int, float)) else s) if s != '' and s is not None else ''}-"
-                                       f"{r.get('type','')}-{expiry}")(r.get('strike')),
+            "contract_key": f"{r.get('symbol','')}-{format(s,'g') if isinstance(s,(int,float)) else s}-{r.get('type','')}-{expiry}",
         })
-    # Sort: nearest expiry first, then by entry date
-    positions.sort(key=lambda p: ((p["dte_remaining"] if p["dte_remaining"] is not None else 99999),
-                                   p["date"] or ""))
+    positions.sort(key=lambda p: ((p["dte_remaining"] if p["dte_remaining"] is not None else 99999), p["date"] or ""))
     return positions
 
-@app.get("/api/spy/intraday/{date}")
-def get_spy_intraday(date: str, _=Depends(verify_token)):
-    """5-minute SPY bars for one date, from outputs/spy_intraday/{date}.json.
 
-    Returns the cached payload as-is. Three success-shapes the caller must handle:
-      - `{date, bars: [...], source, interval, fetched_at}` — bars present
-      - `{date, available: false, reason: "out_of_plan" | "no_data" | "error", message?}`
-      - `{date, available: false, reason: "not_cached"}` — file doesn't exist yet
-    """
-    # Validate the date format to avoid path traversal via the {date} param.
+@app.get("/api/summary")
+async def get_summary(claims: dict = Depends(verify_firebase_token)):
+    import db
+    rows = _firestore_trades_to_api(db.get_trades(claims["uid"]))
+    if not rows:
+        return {"total_trades": 0}
+    spy = [t for t in rows if (t.get("symbol") or "").upper() == "SPY"]
+    wins = [t for t in rows if t.get("is_win") == 1]
+    losses = [t for t in rows if t.get("wl") == "LOSS"]
+    total_pl = sum(t.get("pl") or 0 for t in rows)
+    win_pls = [t["pl"] for t in wins if t.get("pl")]
+    loss_pls = [t["pl"] for t in losses if t.get("pl")]
+    return {
+        "total_trades": len(rows), "spy_trades": len(spy),
+        "other_trades": len(rows) - len(spy),
+        "total_pl": round(total_pl, 2),
+        "win_rate": round(len(wins) / max(len(wins) + len(losses), 1) * 100, 1),
+        "avg_win": round(sum(win_pls) / max(len(win_pls), 1), 2),
+        "avg_loss": round(sum(loss_pls) / max(len(loss_pls), 1), 2),
+        "best_trade": max((t.get("pl") or 0 for t in rows), default=0),
+        "worst_trade": min((t.get("pl") or 0 for t in rows), default=0),
+        "last_updated": max((t.get("date") or "" for t in rows), default=""),
+    }
+
+
+@app.get("/api/notes")
+async def get_notes_endpoint(claims: dict = Depends(verify_firebase_token)):
+    import db
+    return db.get_notes(claims["uid"])
+
+
+@app.post("/api/notes")
+async def save_note_endpoint(request: Request, claims: dict = Depends(verify_firebase_token)):
+    import db
+    body = await request.json()
+    group_id = body.get("group_id")
+    note = body.get("note", "")
+    if not group_id:
+        raise HTTPException(status_code=400, detail="group_id required")
+    db.save_note(claims["uid"], group_id, note)
+    return {"ok": True}
+
+
+# ── SPY / cash-flow data (still from flat files — not user-specific) ───────────
+
+@app.get("/api/spy/intraday/{date}")
+async def get_spy_intraday(date: str, claims: dict = Depends(verify_firebase_token)):
     try:
         datetime.strptime(date, "%Y-%m-%d")
     except ValueError:
@@ -320,15 +464,9 @@ def get_spy_intraday(date: str, _=Depends(verify_token)):
     except json.JSONDecodeError:
         return {"date": date, "available": False, "reason": "corrupt", "bars": []}
 
-@app.get("/api/spy/daily")
-def get_spy_daily(_=Depends(verify_token)):
-    """Per-day SPY + VIX cache for the Calendar overlay.
 
-    Returns the contents of outputs/spy_daily.json as written by spy_daily.py.
-    Used by the calendar to show market context (SPY % change, VIX level) on
-    every cell — including days the user didn't trade. Empty {days:[]} if the
-    cache hasn't been built yet.
-    """
+@app.get("/api/spy/daily")
+async def get_spy_daily(claims: dict = Depends(verify_firebase_token)):
     path = OUTPUTS_DIR / "spy_daily.json"
     if not path.exists():
         return {"days": [], "range": {"start": None, "end": None}, "generated_at": None}
@@ -337,28 +475,20 @@ def get_spy_daily(_=Depends(verify_token)):
     except json.JSONDecodeError:
         return {"days": [], "range": {"start": None, "end": None}, "generated_at": None}
 
-@app.get("/api/cash-flow/events")
-def get_cash_flow_events(date: Optional[str] = Query(None), _=Depends(verify_token)):
-    """Per-transfer event log: deposits / withdrawals / internals / gold fees / dividends / referrals.
 
-    Powers the calendar's day-cell flow indicators and the modal's Cash flow section.
-    Source: outputs/cash_flow_events.jsonl (idempotent, written by every cash_flow.py run).
-    Optional ?date=YYYY-MM-DD filters to a single day.
-    """
+@app.get("/api/cash-flow/events")
+async def get_cash_flow_events(date: Optional[str] = Query(None), claims: dict = Depends(verify_firebase_token)):
     events = _read_jsonl("cash_flow_events.jsonl")
     if date:
         events = [e for e in events if e.get("date") == date]
     return sorted(events, key=lambda e: (e.get("date") or "", e.get("kind") or ""))
 
+
 @app.get("/api/cash-flow")
-def get_cash_flow(_=Depends(verify_token)):
-    """Merge historical (synthetic, from --backfill) + live snapshots.
-    Dedup by UTC date; live snapshot wins on collision (most accurate).
-    """
+async def get_cash_flow(claims: dict = Depends(verify_firebase_token)):
     historical = _read_jsonl("cash_flow_historical.jsonl")
     live = _read_jsonl("cash_flow.jsonl")
     by_date: dict[str, dict] = {}
-    # Insert historical first so live overrides on the same date
     for s in historical:
         ts = s.get("timestamp") or ""
         if ts:
@@ -369,53 +499,25 @@ def get_cash_flow(_=Depends(verify_token)):
             by_date[ts[:10]] = s
     return sorted(by_date.values(), key=lambda x: x.get("timestamp", ""))
 
-@app.get("/api/summary")
-def get_summary(_=Depends(verify_token)):
-    spy = _read_csv("spy_trades.csv")
-    other = _read_csv("other_trades.csv")
-    all_trades = spy + other
-    if not all_trades:
-        return {"total_trades": 0}
 
-    wins = [t for t in all_trades if t.get("is_win") == 1]
-    losses = [t for t in all_trades if t.get("wl") == "LOSS"]
-    total_pl = sum(t.get("pl") or 0 for t in all_trades)
-    win_pls = [t["pl"] for t in wins if t.get("pl")]
-    loss_pls = [t["pl"] for t in losses if t.get("pl")]
+# ── Admin ─────────────────────────────────────────────────────────────────────
 
-    return {
-        "total_trades": len(all_trades),
-        "spy_trades": len(spy),
-        "other_trades": len(other),
-        "total_pl": round(total_pl, 2),
-        "win_rate": round(len(wins) / max(len(wins) + len(losses), 1) * 100, 1),
-        "avg_win": round(sum(win_pls) / max(len(win_pls), 1), 2),
-        "avg_loss": round(sum(loss_pls) / max(len(loss_pls), 1), 2),
-        "best_trade": max((t.get("pl") or 0 for t in all_trades), default=0),
-        "worst_trade": min((t.get("pl") or 0 for t in all_trades), default=0),
-        "last_updated": max((t.get("date") or "" for t in all_trades), default=""),
-    }
+RH_TOKEN_FILE = BASE_DIR / ".rh_token"
 
-@app.get("/api/notes")
-def get_notes(_=Depends(verify_token)):
-    return _read_notes()
+ADMIN_SCRIPTS = {
+    "hood":              [sys.executable, str(BASE_DIR / "snaptrade_hood.py")],
+    "cash_flow":         [sys.executable, str(BASE_DIR / "cash_flow.py")],
+    "backfill":          [sys.executable, str(BASE_DIR / "cash_flow.py"), "--backfill"],
+    "spy_daily":         [sys.executable, str(BASE_DIR / "spy_daily.py")],
+    "spy_intraday":      [sys.executable, str(BASE_DIR / "spy_intraday.py")],
+    "spy_intraday_back": [sys.executable, str(BASE_DIR / "spy_intraday.py"), "--backfill"],
+    "daily_refresh":     [sys.executable, "-u", str(BASE_DIR / "daily_refresh.py")],
+}
 
-@app.post("/api/notes")
-async def save_note(request: Request, _=Depends(verify_token)):
-    body = await request.json()
-    group_id = body.get("group_id")
-    note = body.get("note", "")
-    if not group_id:
-        raise HTTPException(status_code=400, detail="group_id required")
-    notes = _read_notes()
-    if note:
-        notes[group_id] = note
-    else:
-        notes.pop(group_id, None)
-    _write_notes(notes)
-    return {"ok": True}
+_jobs_lock = threading.Lock()
+_jobs: dict = {}
+JOBS_LOG_KEEP = 50
 
-# --- Admin: token status, token update, manual fetch runs ---
 
 def _b64url_decode(s: str) -> bytes:
     pad = "=" * (-len(s) % 4)
@@ -423,10 +525,6 @@ def _b64url_decode(s: str) -> bytes:
 
 
 def _decode_jwt_unverified(token: str) -> dict:
-    """Decode the JWT payload WITHOUT verifying the signature. We don't need
-    cryptographic verification — we're just reading our own copy of an RH-issued
-    token to surface the expiry. The authority on validity is RH's API itself,
-    via /user/."""
     raw = token.strip()
     if raw.lower().startswith("bearer "):
         raw = raw[7:].strip()
@@ -449,7 +547,6 @@ def _read_rh_token() -> Optional[str]:
 
 
 def _mask_token(bearer: str) -> str:
-    """Return 'eyJhbGc…JKvLi' style masked preview."""
     body = bearer.split(" ", 1)[1] if bearer.lower().startswith("bearer ") else bearer
     if len(body) < 16:
         return "***"
@@ -459,16 +556,14 @@ def _mask_token(bearer: str) -> str:
 def _token_status_payload(probe: bool = False) -> dict:
     bearer = _read_rh_token()
     if not bearer:
-        return {"valid": False, "exp": None, "expires_in_seconds": None,
-                "masked": None, "probed": False}
+        return {"valid": False, "exp": None, "expires_in_seconds": None, "masked": None, "probed": False}
     payload = _decode_jwt_unverified(bearer)
     exp = payload.get("exp")
     now = int(time.time())
     expires_in = (exp - now) if isinstance(exp, (int, float)) else None
-    valid_by_exp = expires_in is not None and expires_in > 0
     out = {
-        "valid": valid_by_exp,
-        "exp": (datetime.fromtimestamp(exp, tz=timezone.utc).isoformat() if exp else None),
+        "valid": expires_in is not None and expires_in > 0,
+        "exp": datetime.fromtimestamp(exp, tz=timezone.utc).isoformat() if exp else None,
         "expires_in_seconds": expires_in,
         "masked": _mask_token(bearer),
         "probed": False,
@@ -476,66 +571,75 @@ def _token_status_payload(probe: bool = False) -> dict:
     if probe:
         try:
             r = requests.get("https://api.robinhood.com/user/",
-                             headers={"Authorization": bearer, "Accept": "application/json",
-                                      "User-Agent": "Mozilla/5.0"},
+                             headers={"Authorization": bearer, "Accept": "application/json", "User-Agent": "Mozilla/5.0"},
                              timeout=10)
-            out["probed"] = True
-            out["probe_ok"] = (r.status_code == 200)
-            out["probe_status"] = r.status_code
+            out.update({"probed": True, "probe_ok": r.status_code == 200, "probe_status": r.status_code})
             if r.status_code != 200:
                 out["valid"] = False
         except requests.RequestException as e:
-            out["probed"] = True
-            out["probe_ok"] = False
-            out["probe_error"] = str(e)[:200]
+            out.update({"probed": True, "probe_ok": False, "probe_error": str(e)[:200]})
     return out
 
 
 @app.get("/api/admin/token-status")
-def admin_token_status(probe: bool = Query(False), _=Depends(verify_token)):
+async def admin_token_status(probe: bool = Query(False), claims: dict = Depends(verify_firebase_token)):
     return _token_status_payload(probe=probe)
+
+
+@app.get("/api/admin/snaptrade-status")
+async def admin_snaptrade_status(claims: dict = Depends(verify_firebase_token)):
+    import db
+    uid = claims["uid"]
+    user = db.get_user(uid)
+    if not user:
+        return {"connected": False, "error": "User not registered", "accounts": []}
+    try:
+        st = _snaptrade_client()
+        resp = st.account_information.list_user_accounts(
+            user_id=user["snaptrade_user_id"],
+            user_secret=user["snaptrade_user_secret"],
+        )
+        accounts = [
+            {"name": a.get("name"), "number": a.get("number"), "type": a.get("meta", {}).get("type")}
+            for a in (resp.body or [])
+        ]
+        return {"connected": True, "accounts": accounts}
+    except Exception as e:
+        return {"connected": False, "error": str(e)[:300], "accounts": []}
 
 
 _BEARER_RE = re.compile(r"Bearer\s+([A-Za-z0-9._\-]+)", re.IGNORECASE)
 
 
 def _extract_token(blob: str) -> Optional[str]:
-    """Pull a Bearer token out of: a raw JWT, 'Bearer <jwt>', or a curl-paste
-    that contains a -H 'Authorization: Bearer <jwt>' line."""
     if not blob:
         return None
     blob = blob.strip()
     m = _BEARER_RE.search(blob)
     if m:
         return f"Bearer {m.group(1)}"
-    # Maybe just a raw JWT
     if re.fullmatch(r"[A-Za-z0-9._\-]+", blob) and blob.count(".") >= 2:
         return f"Bearer {blob}"
     return None
 
 
 @app.post("/api/admin/token")
-async def admin_set_token(request: Request, _=Depends(verify_token)):
+async def admin_set_token(request: Request, claims: dict = Depends(verify_firebase_token)):
     body = await request.json()
     raw = body.get("token", "") or body.get("blob", "")
     bearer = _extract_token(raw)
     if not bearer:
-        raise HTTPException(status_code=400,
-                            detail="Could not find a Bearer token in input")
-    # Validate against RH before persisting
+        raise HTTPException(status_code=400, detail="Could not find a Bearer token in input")
     try:
         r = requests.get("https://api.robinhood.com/user/",
-                         headers={"Authorization": bearer, "Accept": "application/json",
-                                  "User-Agent": "Mozilla/5.0"},
+                         headers={"Authorization": bearer, "Accept": "application/json", "User-Agent": "Mozilla/5.0"},
                          timeout=10)
     except requests.RequestException as e:
         raise HTTPException(status_code=502, detail=f"Could not reach RH: {e}")
     if r.status_code == 401:
         raise HTTPException(status_code=400, detail="RH rejected the token (401)")
     if r.status_code != 200:
-        raise HTTPException(status_code=400,
-                            detail=f"RH returned HTTP {r.status_code}; not saving")
-    # Atomic write with chmod 600
+        raise HTTPException(status_code=400, detail=f"RH returned HTTP {r.status_code}; not saving")
     RH_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".rh_token.", dir=str(RH_TOKEN_FILE.parent))
     try:
@@ -558,31 +662,19 @@ def _any_running_job() -> Optional[str]:
     return None
 
 
-JOBS_LOG_KEEP = 50  # Retain only the N most recent log files; prune at every spawn.
-
-
 def _prune_old_job_logs(keep: int = JOBS_LOG_KEEP) -> None:
-    """Delete oldest *.log files in JOBS_DIR, keeping the `keep` most recent by mtime.
-
-    Called at the start of every job spawn — amortized cost is O(N) per click,
-    negligible at our scale (<100 files). The newest file is the one we're
-    about to write, so no in-flight log can be deleted by this pass.
-    """
     if not JOBS_DIR.exists():
         return
     try:
         files = sorted(
             (p for p in JOBS_DIR.iterdir() if p.is_file() and p.suffix == ".log"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
+            key=lambda p: p.stat().st_mtime, reverse=True,
         )
     except OSError:
         return
     for p in files[keep:]:
-        try:
-            p.unlink()
-        except OSError:
-            pass
+        try: p.unlink()
+        except OSError: pass
 
 
 def _spawn_job(script: str) -> str:
@@ -592,9 +684,6 @@ def _spawn_job(script: str) -> str:
     job_id = uuid.uuid4().hex[:12]
     log_path = JOBS_DIR / f"{job_id}.log"
     log_file = open(log_path, "w")
-    # Force unbuffered stdout in the child so the admin log file shows progress
-    # in real time. Without this, Python block-buffers stdout (4KB+) when
-    # redirected to a file, so users see nothing until the script finishes.
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     proc = subprocess.Popen(
@@ -603,20 +692,14 @@ def _spawn_job(script: str) -> str:
         bufsize=1, text=True,
     )
     job = {
-        "id": job_id,
-        "script": script,
-        "state": "running",
+        "id": job_id, "script": script, "state": "running",
         "started_at": datetime.now(timezone.utc).isoformat(),
-        "ended_at": None,
-        "exit_code": None,
-        "log_path": str(log_path),
-        "proc": proc,
-        "log_file_handle": log_file,
+        "ended_at": None, "exit_code": None,
+        "log_path": str(log_path), "proc": proc, "log_file_handle": log_file,
     }
     with _jobs_lock:
         _jobs[job_id] = job
 
-    # Watcher thread: when proc finishes, flip state and close handle
     def _watch():
         rc = proc.wait()
         with _jobs_lock:
@@ -646,34 +729,28 @@ def _job_payload(job: dict, log_tail_bytes: int = 32768) -> dict:
         except OSError:
             pass
     return {
-        "id": job["id"],
-        "script": job["script"],
-        "state": job["state"],
-        "started_at": job["started_at"],
-        "ended_at": job["ended_at"],
-        "exit_code": job["exit_code"],
-        "log_tail": log_tail,
+        "id": job["id"], "script": job["script"], "state": job["state"],
+        "started_at": job["started_at"], "ended_at": job["ended_at"],
+        "exit_code": job["exit_code"], "log_tail": log_tail,
     }
 
 
 @app.post("/api/admin/run")
-async def admin_run(request: Request, _=Depends(verify_token)):
+async def admin_run(request: Request, claims: dict = Depends(verify_firebase_token)):
     body = await request.json()
     script = body.get("script", "")
     if script not in ADMIN_SCRIPTS:
-        raise HTTPException(status_code=400,
-                            detail=f"Unknown script. Allowed: {sorted(ADMIN_SCRIPTS)}")
+        raise HTTPException(status_code=400, detail=f"Unknown script. Allowed: {sorted(ADMIN_SCRIPTS)}")
     busy = _any_running_job()
     if busy:
-        raise HTTPException(status_code=409,
-                            detail=f"Another job is running ({busy}); wait for it to finish")
+        raise HTTPException(status_code=409, detail=f"Another job is running ({busy})")
     jid = _spawn_job(script)
     with _jobs_lock:
         return _job_payload(_jobs[jid])
 
 
 @app.get("/api/admin/run/{job_id}")
-def admin_run_status(job_id: str, _=Depends(verify_token)):
+async def admin_run_status(job_id: str, claims: dict = Depends(verify_firebase_token)):
     with _jobs_lock:
         job = _jobs.get(job_id)
     if not job:
@@ -682,31 +759,20 @@ def admin_run_status(job_id: str, _=Depends(verify_token)):
 
 
 @app.get("/api/admin/runs")
-def admin_recent_runs(_=Depends(verify_token)):
-    """List recent jobs (newest first), small payload — for showing history."""
+async def admin_recent_runs(claims: dict = Depends(verify_firebase_token)):
     with _jobs_lock:
         jobs = list(_jobs.values())
     jobs.sort(key=lambda j: j.get("started_at") or "", reverse=True)
     return [{
         "id": j["id"], "script": j["script"], "state": j["state"],
-        "started_at": j["started_at"], "ended_at": j["ended_at"],
-        "exit_code": j["exit_code"],
+        "started_at": j["started_at"], "ended_at": j["ended_at"], "exit_code": j["exit_code"],
     } for j in jobs[:20]]
 
 
-# --- Dashboard route ---
+# ── Static files ──────────────────────────────────────────────────────────────
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 @app.get("/", include_in_schema=False)
 def root():
-    return RedirectResponse(url="/dashboard")
-
-@app.get("/dashboard", include_in_schema=False)
-def dashboard(request: Request, token: Optional[str] = Query(None)):
-    # Verify auth
-    verify_token(request, token)
-    html = (STATIC_DIR / "index.html").read_text()
-    return HTMLResponse(html)
-
-# --- Static files (no auth — the dashboard shell gates access) ---
-
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    return HTMLResponse((STATIC_DIR / "index.html").read_text())

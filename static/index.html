@@ -24,19 +24,77 @@
     <a class="nav-tab" data-view="portfolio">Portfolio</a>
     <a class="nav-tab" data-view="admin">Admin</a>
   </div>
+  <div class="nav-user">
+    <div id="nav-user-photo" style="display:none;width:28px;height:28px;border-radius:50%;background-size:cover;background-position:center;flex-shrink:0;"></div>
+    <span id="nav-user-name" style="color:#94a3b8;font-size:0.8rem;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+    <button onclick="signOutUser()" style="background:none;border:1px solid #334155;color:#64748b;border-radius:6px;padding:4px 10px;font-size:0.75rem;cursor:pointer;">Sign out</button>
+  </div>
 </nav>
 
 <div id="app" class="app-container"></div>
 
-<script>
-// Token from query param — persist for API calls
-const params = new URLSearchParams(window.location.search);
-const TOKEN = params.get('token') || '';
+<!-- Firebase SDK -->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import { getAuth, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
 
-function apiFetch(url, opts = {}) {
+  const firebaseConfig = {
+    apiKey: "AIzaSyDQ-I5TUeIkrn1SpCI2cTamgRnjR4qHp_c",
+    authDomain: "intervi-2ee7a.firebaseapp.com",
+    projectId: "intervi-2ee7a",
+    storageBucket: "intervi-2ee7a.firebasestorage.app",
+    messagingSenderId: "455347633345",
+    appId: "1:455347633345:web:7dc3b1918dd6a8b6656840",
+  };
+
+  const fbApp = initializeApp(firebaseConfig);
+  const auth = getAuth(fbApp);
+
+  onAuthStateChanged(auth, async user => {
+    if (!user) {
+      window.location.href = "/static/login.html";
+      return;
+    }
+
+    // Make ID token globally available for apiFetch
+    window.__fbUser = user;
+    window.__fbToken = await user.getIdToken();
+
+    // Refresh token every 50 min (tokens expire after 1hr)
+    setInterval(async () => {
+      window.__fbToken = await user.getIdToken(true);
+    }, 50 * 60 * 1000);
+
+    // Show user info in nav
+    const nameEl = document.getElementById("nav-user-name");
+    const photoEl = document.getElementById("nav-user-photo");
+    if (nameEl) nameEl.textContent = user.displayName || user.email || "";
+    if (photoEl && user.photoURL) {
+      photoEl.style.backgroundImage = `url(${user.photoURL})`;
+      photoEl.style.display = "block";
+    }
+
+    // Signal that auth is ready — views waiting on this can now fetch
+    window.dispatchEvent(new Event("auth-ready"));
+  });
+
+  // Expose sign-out globally so nav button can call it
+  window.signOutUser = () => signOut(auth).then(() => { window.location.href = "/static/login.html"; });
+</script>
+
+<script>
+// Resolves once Firebase auth is ready and token is available
+window.__authReady = new Promise(resolve => {
+  window.addEventListener('auth-ready', resolve, { once: true });
+});
+
+async function apiFetch(url, opts = {}) {
+  await window.__authReady;
   const headers = opts.headers || {};
-  if (TOKEN) headers['Authorization'] = 'Bearer ' + TOKEN;
+  const token = window.__fbToken || '';
+  if (token) headers['Authorization'] = 'Bearer ' + token;
   return fetch(url, { ...opts, headers }).then(r => {
+    if (r.status === 401) { window.location.href = "/static/login.html"; throw new Error("Unauthorized"); }
     if (!r.ok) throw new Error('API error ' + r.status);
     return r.json();
   });

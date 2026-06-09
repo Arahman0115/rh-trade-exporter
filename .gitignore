@@ -15,6 +15,7 @@ __pycache__/
 .rh_accounts.json
 .rh_resolved_symbols.json
 .rh_instrument_cache.json
-
-
 *.xlsx
+.env
+firebase-service-account.json
+service_account_key.json

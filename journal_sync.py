@@ -432,14 +432,14 @@ def extend_table_range(ws, new_last_row: int):
 # ───────────────────────── fetch integration ─────────────────────────
 
 def run_hood_fetch(after_date: date | None) -> None:
-    """Subprocess hood.py with --after-date <max_journal_date>. Abort on failure."""
-    cmd = [sys.executable, str(SCRIPT_DIR / "hood.py"), "--symbol", "SPY"]
+    """Subprocess snaptrade_hood.py with --start <max_journal_date>. Abort on failure."""
+    cmd = [sys.executable, str(SCRIPT_DIR / "snaptrade_hood.py"), "--symbol", "SPY"]
     if after_date:
-        cmd += ["--after-date", after_date.isoformat()]
+        cmd += ["--start", after_date.isoformat()]
     print(f"🪝 Running: {' '.join(cmd)}")
     result = subprocess.run(cmd, cwd=SCRIPT_DIR)
     if result.returncode != 0:
-        print(f"❌ hood.py failed (exit {result.returncode}). Journal NOT modified.", file=sys.stderr)
+        print(f"❌ snaptrade_hood.py failed (exit {result.returncode}). Journal NOT modified.", file=sys.stderr)
         sys.exit(result.returncode)
 
 
